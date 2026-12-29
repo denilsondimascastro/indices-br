@@ -61,10 +61,21 @@ def iso(d):         # 04/12/2026 -> 2026-12-04
 
 
 def sgs(code, ini):
+    """Série do SGS. Repete se a resposta vier vazia ou quebrada (o BC às vezes devolve página de erro)."""
     d0 = br(ini)
     url = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.%s/dados?formato=json&dataInicial=%s" % (code, d0))
+    dados_ = None
+    for i in range(5):
+        try:
+            dados_ = json.loads(get(url, 60, 2))
+            break
+        except Exception as e:
+            print("SGS %s: resposta inválida (%s), tentativa %d/5" % (code, e, i + 1), file=sys.stderr)
+            time.sleep(5 * (i + 1))
+    if dados_ is None:
+        raise RuntimeError("SGS %s indisponível" % code)
     out = []
-    for x in json.loads(get(url)):
+    for x in dados_:
         try:
             out.append((iso(x["data"]), float(x["valor"])))
         except (KeyError, ValueError):
@@ -253,15 +264,27 @@ def ptax_historico(antigo, pt):
 
 
 def build(antigo=None):
-    pt = sgs(1, INI)
+    pt = tentar("PTAX (SGS 1)", lambda: sgs(1, INI))
+    hist = ptax_historico(antigo, pt)
+    if not pt and hist.get("USD"):             # SGS fora do ar: usa o dólar do histórico diário
+        pt = [(iso(d), v) for d, v in hist["USD"] if iso(d) >= INI]
     if not pt:
         raise SystemExit("PTAX vazia: abortando sem alterar o arquivo")
     br_ = tentar("Brent spot (FRED)", lambda: fred_brent(INI))
     if not br_:
         print("aviso: Brent spot indisponível, mantendo o valor anterior do arquivo", file=sys.stderr)
-    ipca_s, ipca = monthly_index(433)
-    inpc_s, inpc = monthly_index(188)
-    igpm_s, igpm = monthly_index(189)
+    idx = {}
+    for nome, cod in (("ipca", 433), ("inpc", 188), ("igpm", 189)):
+        r = tentar(nome.upper(), lambda c=cod: monthly_index(c))
+        if r:
+            idx[nome] = r
+        elif antigo and nome in antigo:        # mantém o que já estava no arquivo
+            idx[nome] = (antigo.get(nome + "S", {}), antigo[nome])
+        else:
+            raise SystemExit(nome.upper() + " indisponível e sem valor anterior")
+    ipca_s, ipca = idx["ipca"]
+    inpc_s, inpc = idx["inpc"]
+    igpm_s, igpm = idx["igpm"]
     out = {
         "versao": 1,
         "fontes": ("PTAX venda (SGS 1 e Olinda, Banco Central; USD, EUR, CHF, GBP e JPY) · Brent spot EIA via FRED (DCOILBRENTEU) · "
@@ -269,7 +292,7 @@ def build(antigo=None):
         "ptax": {"d": br(pt[-1][0]), "v": pt[-1][1], "var": var(pt)},
         "ptaxM": monthly_avg(pt),
         "ptaxD": [[br(d), v] for d, v in pt[-60:]],
-        "ptaxH": ptax_historico(antigo, pt),
+        "ptaxH": hist,
         "ipca": ipca, "inpc": inpc, "igpm": igpm,
         "ipcaS": ipca_s, "inpcS": inpc_s, "igpmS": igpm_s,
     }
@@ -315,6 +338,12 @@ def main():
             w = csv.writer(f)
             w.writerow(["data", "valor"])
             w.writerows(rows)
+    with open(os.path.join(OUT_DIR, "ptax_recente.csv"), "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)                      # últimas 15 cotações de cada moeda (arquivo pequeno, fácil de ler)
+        w.writerow(["moeda", "data", "venda"])
+        for m, rows in novo["ptaxH"].items():
+            for d, v in rows[-15:]:
+                w.writerow([m, d, v])
     print("atualizado:", novo["atualizado"], "· PTAX", novo["ptax"], "· Brent", novo.get("brent"),
           "· moedas", {k: len(v) for k, v in novo["ptaxH"].items()})
 

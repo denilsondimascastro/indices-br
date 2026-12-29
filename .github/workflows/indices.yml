@@ -2,10 +2,10 @@ name: Atualizar índices (PTAX, Brent, IPCA, INPC, IGP-M)
 
 on:
   schedule:
-    # a cada 15 minutos, das 8h às 19h (Brasília), de segunda a sexta (o cron do GitHub usa UTC)
-    - cron: "*/15 11-22 * * 1-5"
-    # uma conferência extra à noite, para pegar o fechamento do dia
-    - cron: "30 23 * * 1-5"
+    # 3 vezes por dia útil (o cron do GitHub usa UTC; Brasília = UTC-3):
+    - cron: "30 11 * * 1-5"   # 08:30  inflação e abertura do dia
+    - cron: "30 16 * * 1-5"   # 13:30  logo depois do fechamento da PTAX
+    - cron: "0 23 * * 1-5"    # 20:00  conferência final do dia
   workflow_dispatch: {}          # botão "Run workflow" para rodar na hora
 
 permissions:

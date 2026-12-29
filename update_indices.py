@@ -24,6 +24,7 @@ import io
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -34,10 +35,19 @@ MOEDAS = ["USD", "EUR", "CHF", "GBP", "JPY"]
 UA = {"User-Agent": "painel-compras-indices/1.1"}
 
 
-def get(url, timeout=30):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8")
+def get(url, timeout=60, tentativas=4):
+    """GET com espera maior e novas tentativas (o servidor do Banco Central às vezes demora)."""
+    ultimo = None
+    for i in range(tentativas):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=max(timeout, 60)) as r:
+                return r.read().decode("utf-8")
+        except Exception as e:                # timeout, erro 5xx, conexão cortada
+            ultimo = e
+            print("tentativa %d/%d falhou (%s): %s" % (i + 1, tentativas, e, url[:90]), file=sys.stderr)
+            time.sleep(3 * (i + 1))
+    raise ultimo
 
 
 def br(d):          # 2026-12-04 -> 04/12/2026
@@ -176,9 +186,11 @@ def ptax_historico(antigo, pt):
 
 def build(antigo=None):
     pt = sgs(1, INI)
-    br_ = fred_brent(INI)
-    if not pt or not br_:
-        raise SystemExit("PTAX ou Brent vazios: abortando sem alterar o arquivo")
+    if not pt:
+        raise SystemExit("PTAX vazia: abortando sem alterar o arquivo")
+    br_ = tentar("Brent spot (FRED)", lambda: fred_brent(INI))
+    if not br_:
+        print("aviso: Brent spot indisponível, mantendo o valor anterior do arquivo", file=sys.stderr)
     ipca_s, ipca = monthly_index(433)
     inpc_s, inpc = monthly_index(188)
     igpm_s, igpm = monthly_index(189)
@@ -187,15 +199,20 @@ def build(antigo=None):
         "fontes": ("PTAX venda (SGS 1 e Olinda, Banco Central; USD, EUR, CHF, GBP e JPY) · Brent spot EIA via FRED (DCOILBRENTEU) · "
                    "Brent futuro ICE (fechamento) · IPCA (SGS 433), INPC (SGS 188) e IGP-M (SGS 189), Banco Central"),
         "ptax": {"d": br(pt[-1][0]), "v": pt[-1][1], "var": var(pt)},
-        "brent": {"d": br(br_[-1][0]), "v": br_[-1][1], "var": var(br_)},
         "ptaxM": monthly_avg(pt),
-        "brentM": monthly_avg(br_),
         "ptaxD": [[br(d), v] for d, v in pt[-60:]],
-        "brentD": [[br(d), v] for d, v in br_[-60:]],
         "ptaxH": ptax_historico(antigo, pt),
         "ipca": ipca, "inpc": inpc, "igpm": igpm,
         "ipcaS": ipca_s, "inpcS": inpc_s, "igpmS": igpm_s,
     }
+    if br_:
+        out["brent"] = {"d": br(br_[-1][0]), "v": br_[-1][1], "var": var(br_)}
+        out["brentM"] = monthly_avg(br_)
+        out["brentD"] = [[br(d), v] for d, v in br_[-60:]]
+    else:                                      # FRED fora do ar: reaproveita o Brent que já estava no arquivo
+        for k in ("brent", "brentM", "brentD"):
+            if antigo and k in antigo:
+                out[k] = antigo[k]
     ice = tentar("Brent futuro", brent_ice)
     if ice:
         out["brentIce"] = ice
@@ -224,11 +241,13 @@ def main():
     with open(path, "w", encoding="utf-8") as f:
         json.dump(novo, f, ensure_ascii=False, separators=(",", ":"))
     for nome, rows in (("ptax", pt), ("brent", br_)):          # CSV simples para Power BI e Excel
+        if not rows:
+            continue
         with open(os.path.join(OUT_DIR, nome + ".csv"), "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["data", "valor"])
             w.writerows(rows)
-    print("atualizado:", novo["atualizado"], "· PTAX", novo["ptax"], "· Brent", novo["brent"],
+    print("atualizado:", novo["atualizado"], "· PTAX", novo["ptax"], "· Brent", novo.get("brent"),
           "· moedas", {k: len(v) for k, v in novo["ptaxH"].items()})
 
 

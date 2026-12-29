@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Atualiza data/indices.json com PTAX (todas as moedas), Brent, IPCA, INPC e IGP-M.
+
+Só usa a biblioteca padrão do Python. Feito para rodar no GitHub Actions
+(veja .github/workflows/indices.yml), mas roda em qualquer máquina com internet.
+
+Fontes (todas abertas, sem chave):
+  PTAX venda USD (fechamento)  Banco Central, SGS 1
+  PTAX venda USD, EUR, CHF, GBP, JPY (fechamento, série diária)
+                               Banco Central, Olinda (CotacaoMoedaPeriodoFechamento) -> campo ptaxH
+  PTAX intradia (boletins)     Banco Central, Olinda (CotacaoDolarPeriodo)
+  Brent spot                   EIA via FRED, série DCOILBRENTEU
+  Brent futuro (1º venc.)      Yahoo Finance, símbolo BZ=F (opcional, pode falhar)
+  IPCA, INPC, IGP-M            Banco Central, SGS 433, 188 e 189
+
+O arquivo gerado tem o mesmo formato que o Painel de Compras lê (dados/indices.json).
+O campo novo "ptaxH" traz {"USD":[["dd/mm/aaaa",valor],...],"EUR":[...],...}: só dias úteis
+com PTAX de fechamento, desde PTAX_INI (padrão 2025-01-01). O painel usa a última cotação
+anterior à data de cada pedido.
+"""
+import csv
+import datetime as dt
+import io
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+OUT_DIR = os.environ.get("OUT_DIR", "data")
+INI = os.environ.get("INI", "2024-08-01")          # início das séries
+PTAX_INI = os.environ.get("PTAX_INI", "2025-01-01")  # início da série diária de PTAX por moeda
+MOEDAS = ["USD", "EUR", "CHF", "GBP", "JPY"]
+UA = {"User-Agent": "painel-compras-indices/1.1"}
+
+
+def get(url, timeout=30):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8")
+
+
+def br(d):          # 2026-12-04 -> 04/12/2026
+    return "{2}/{1}/{0}".format(*d.split("-"))
+
+
+def iso(d):         # 04/12/2026 -> 2026-12-04
+    return "{2}-{1}-{0}".format(*d.split("/"))
+
+
+def sgs(code, ini):
+    d0 = br(ini)
+    url = ("https://api.bcb.gov.br/dados/serie/bcdata.sgs.%s/dados?formato=json&dataInicial=%s" % (code, d0))
+    out = []
+    for x in json.loads(get(url)):
+        try:
+            out.append((iso(x["data"]), float(x["valor"])))
+        except (KeyError, ValueError):
+            pass
+    return out
+
+
+def ptax_moeda(moeda, ini, fim=None):
+    """PTAX de venda (fechamento) dia a dia de uma moeda, pelo Olinda do Banco Central.
+
+    Devolve [(aaaa-mm-dd, valor), ...] ordenado. Só entram boletins de fechamento
+    (a PTAX do dia é a média dos quatro boletins, divulgada no Fechamento PTAX)."""
+    fim = fim or dt.date.today().isoformat()
+    f = lambda d: "{1}-{2}-{0}".format(*d.split("-"))   # aaaa-mm-dd -> mm-dd-aaaa
+    q = urllib.parse.urlencode({
+        "@codigoMoeda": "'%s'" % moeda,
+        "@dataInicialCotacao": "'%s'" % f(ini),
+        "@dataFinalCotacao": "'%s'" % f(fim),
+        "$format": "json", "$top": "20000",
+    }, quote_via=urllib.parse.quote, safe="@'$")
+    url = ("https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/"
+           "CotacaoMoedaPeriodoFechamento(codigoMoeda=@codigoMoeda,dataInicialCotacao=@dataInicialCotacao,"
+           "dataFinalCotacao=@dataFinalCotacao)?" + q)
+    out = {}
+    for x in json.loads(get(url, 60)).get("value", []):
+        try:
+            if "fechamento" not in str(x.get("tipoBoletim", "")).lower():
+                continue
+            v = float(x["cotacaoVenda"])
+            if v > 0:
+                out[x["dataHoraCotacao"][:10]] = v
+        except (KeyError, ValueError, TypeError):
+            pass
+    return sorted(out.items())
+
+
+def fred_brent(ini):
+    txt = get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DCOILBRENTEU&cosd=" + ini)
+    out = []
+    for row in list(csv.reader(io.StringIO(txt)))[1:]:
+        if len(row) >= 2:
+            try:
+                out.append((row[0], float(row[1])))      # "." (feriado) não converte e é ignorado
+            except ValueError:
+                pass
+    return out
+
+
+def monthly_avg(rows):
+    g = {}
+    for d, v in rows:
+        g.setdefault(d[:7], []).append(v)
+    return {k: round(sum(v) / len(v), 4) for k, v in sorted(g.items())}
+
+
+def a12(m):
+    ks = sorted(m)[-12:]
+    p = 1.0
+    for k in ks:
+        p *= 1 + m[k] / 100
+    return round((p - 1) * 100, 2)
+
+
+def monthly_index(code):
+    rows = sgs(code, "2024-07-01")
+    m = {d[:7]: v for d, v in rows}
+    last = sorted(m)[-1]
+    return m, {"ym": last, "m": m[last], "a12": a12(m)}
+
+
+def ptax_hoje():
+    """Último boletim PTAX do dia (abertura/intermediário/fechamento). Opcional."""
+    hoje = dt.date.today()
+    s = hoje.strftime("%m-%d-%Y")
+    url = ("https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/"
+           "CotacaoDolarPeriodo(dataInicial=@i,dataFinalCotacao=@f)?@i='%s'&@f='%s'&$format=json" % (s, s))
+    v = json.loads(get(url)).get("value", [])
+    if not v:
+        return None
+    u = sorted(v, key=lambda x: x["dataHoraCotacao"])[-1]
+    hora = u["dataHoraCotacao"][11:13] + "h"
+    return {"d": hoje.strftime("%d/%m/%Y"), "h": hora, "b": u.get("tipoBoletim", "Boletim"), "v": float(u["cotacaoVenda"])}
+
+
+def brent_ice():
+    """Brent futuro (1º vencimento) no Yahoo Finance. Opcional: não é API oficial."""
+    j = json.loads(get("https://query1.finance.yahoo.com/v8/finance/chart/BZ=F?interval=1d&range=5d"))
+    r = j["chart"]["result"][0]
+    px = r["meta"]["regularMarketPrice"]
+    ts = r["meta"]["regularMarketTime"]
+    d = dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%d/%m/%Y")
+    return {"d": d, "v": round(float(px), 2), "contrato": "1º venc.", "fonte": "Yahoo Finance (BZ=F)"}
+
+
+def tentar(nome, fn):
+    try:
+        return fn()
+    except Exception as e:                    # fonte opcional fora do ar não derruba a rotina
+        print("aviso: %s indisponível (%s)" % (nome, e), file=sys.stderr)
+        return None
+
+
+def var(rows):
+    return round((rows[-1][1] / rows[-2][1] - 1) * 100, 2) if len(rows) > 1 else None
+
+
+def ptax_historico(antigo, pt):
+    """PTAX diária de cada moeda. Se uma moeda falhar, mantém o que já estava no arquivo."""
+    ant = (antigo or {}).get("ptaxH") or {}
+    h = {}
+    for m in MOEDAS:
+        rows = tentar("PTAX " + m, lambda m=m: ptax_moeda(m, PTAX_INI))
+        if rows:
+            h[m] = [[br(d), v] for d, v in rows]
+        elif m in ant:
+            h[m] = ant[m]
+        elif m == "USD":                      # sem o Olinda, o dólar vem da série SGS 1
+            h[m] = [[br(d), v] for d, v in pt if d >= PTAX_INI]
+    return h
+
+
+def build(antigo=None):
+    pt = sgs(1, INI)
+    br_ = fred_brent(INI)
+    if not pt or not br_:
+        raise SystemExit("PTAX ou Brent vazios: abortando sem alterar o arquivo")
+    ipca_s, ipca = monthly_index(433)
+    inpc_s, inpc = monthly_index(188)
+    igpm_s, igpm = monthly_index(189)
+    out = {
+        "versao": 1,
+        "fontes": ("PTAX venda (SGS 1 e Olinda, Banco Central; USD, EUR, CHF, GBP e JPY) · Brent spot EIA via FRED (DCOILBRENTEU) · "
+                   "Brent futuro ICE (fechamento) · IPCA (SGS 433), INPC (SGS 188) e IGP-M (SGS 189), Banco Central"),
+        "ptax": {"d": br(pt[-1][0]), "v": pt[-1][1], "var": var(pt)},
+        "brent": {"d": br(br_[-1][0]), "v": br_[-1][1], "var": var(br_)},
+        "ptaxM": monthly_avg(pt),
+        "brentM": monthly_avg(br_),
+        "ptaxD": [[br(d), v] for d, v in pt[-60:]],
+        "brentD": [[br(d), v] for d, v in br_[-60:]],
+        "ptaxH": ptax_historico(antigo, pt),
+        "ipca": ipca, "inpc": inpc, "igpm": igpm,
+        "ipcaS": ipca_s, "inpcS": inpc_s, "igpmS": igpm_s,
+    }
+    ice = tentar("Brent futuro", brent_ice)
+    if ice:
+        out["brentIce"] = ice
+    h = tentar("PTAX intradia", ptax_hoje)
+    if h and iso(h["d"]) > pt[-1][0]:
+        out["ptaxHoje"] = h
+    return out, pt, br_
+
+
+def dados(o):
+    return {k: v for k, v in o.items() if k not in ("atualizado",)}
+
+
+def main():
+    os.makedirs(OUT_DIR, exist_ok=True)
+    path = os.path.join(OUT_DIR, "indices.json")
+    try:
+        antigo = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        antigo = None
+    novo, pt, br_ = build(antigo)
+    if antigo and dados(antigo) == dados(novo):
+        print("sem mudanças")
+        return
+    novo["atualizado"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(novo, f, ensure_ascii=False, separators=(",", ":"))
+    for nome, rows in (("ptax", pt), ("brent", br_)):          # CSV simples para Power BI e Excel
+        with open(os.path.join(OUT_DIR, nome + ".csv"), "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["data", "valor"])
+            w.writerows(rows)
+    print("atualizado:", novo["atualizado"], "· PTAX", novo["ptax"], "· Brent", novo["brent"],
+          "· moedas", {k: len(v) for k, v in novo["ptaxH"].items()})
+
+
+if __name__ == "__main__":
+    main()

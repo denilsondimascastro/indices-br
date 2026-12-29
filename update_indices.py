@@ -26,13 +26,15 @@ import os
 import sys
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 OUT_DIR = os.environ.get("OUT_DIR", "data")
 INI = os.environ.get("INI", "2024-08-01")          # início das séries
 PTAX_INI = os.environ.get("PTAX_INI", "2025-01-01")  # início da série diária de PTAX por moeda
 MOEDAS = ["USD", "EUR", "CHF", "GBP", "JPY"]
-UA = {"User-Agent": "painel-compras-indices/1.1"}
+UA = {"User-Agent": "painel-compras-indices/1.2"}
 
 
 def get(url, timeout=60, tentativas=4):
@@ -70,7 +72,7 @@ def sgs(code, ini):
     return out
 
 
-def ptax_moeda(moeda, ini, fim=None):
+def ptax_moeda(moeda, ini, fim=None, tentativas=4):
     """PTAX de venda (fechamento) dia a dia de uma moeda, pelo Olinda do Banco Central.
 
     Devolve [(aaaa-mm-dd, valor), ...] ordenado. Só entram boletins de fechamento
@@ -87,7 +89,7 @@ def ptax_moeda(moeda, ini, fim=None):
            "CotacaoMoedaPeriodoFechamento(codigoMoeda=@codigoMoeda,dataInicialCotacao=@dataInicialCotacao,"
            "dataFinalCotacao=@dataFinalCotacao)?" + q)
     out = {}
-    for x in json.loads(get(url, 60)).get("value", []):
+    for x in json.loads(get(url, 60, tentativas)).get("value", []):
         try:
             if "fechamento" not in str(x.get("tipoBoletim", "")).lower():
                 continue
@@ -169,18 +171,84 @@ def var(rows):
     return round((rows[-1][1] / rows[-2][1] - 1) * 100, 2) if len(rows) > 1 else None
 
 
+def ptax_csv_dia(d):
+    """Fechamento PTAX de um dia (aaaa-mm-dd) pelo arquivo oficial do Banco Central.
+    Devolve {moeda: venda} ou None se não houve cotação (feriado) ou o arquivo não abriu."""
+    url = "https://www4.bcb.gov.br/Download/fechamento/%s.csv" % d.replace("-", "")
+    for i in range(3):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=40) as r:
+                txt = r.read().decode("latin-1")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None                    # sem boletim nesse dia
+            time.sleep(2 * (i + 1))
+        except Exception:
+            time.sleep(2 * (i + 1))
+    else:
+        return None
+    out = {}
+    for ln in txt.splitlines():
+        c = ln.strip().split(";")
+        if len(c) >= 6 and c[3].strip() in MOEDAS:
+            try:
+                v = float(c[5].replace(",", "."))
+                if v > 0:
+                    out[c[3].strip()] = v
+            except ValueError:
+                pass
+    return out or None
+
+
+def ptax_csv(ini, ant):
+    """Plano B: baixa o arquivo de fechamento de cada dia útil (só os dias que faltam)."""
+    ult = [ant[m][-1][0] for m in MOEDAS if ant.get(m)]
+    ini_d = dt.date.fromisoformat(ini)
+    if len(ult) == len(MOEDAS):                # já há histórico: refaz só os últimos dias
+        ini_d = max(ini_d, dt.date.fromisoformat(iso(min(ult, key=iso))) - dt.timedelta(days=7))
+    hoje = dt.date.today()
+    dias = [ini_d + dt.timedelta(days=i) for i in range((hoje - ini_d).days + 1)]
+    dias = [d.isoformat() for d in dias if d.weekday() < 5]
+    print("PTAX por arquivo diário do BC: %d dias a consultar" % len(dias), file=sys.stderr)
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(ptax_csv_dia, dias))
+    h = {m: {} for m in MOEDAS}
+    for m in MOEDAS:                           # parte do que já existia
+        for d, v in ant.get(m, []):
+            h[m][iso(d)] = v
+    for d, r in zip(dias, res):
+        for m, v in (r or {}).items():
+            h[m][d] = v
+    return {m: [[br(d), h[m][d]] for d in sorted(h[m])] for m in MOEDAS if h[m]}
+
+
 def ptax_historico(antigo, pt):
-    """PTAX diária de cada moeda. Se uma moeda falhar, mantém o que já estava no arquivo."""
+    """PTAX diária de cada moeda. Tenta o Olinda; se ele falhar (erro 500), usa o arquivo diário
+    de fechamento do BC; se uma moeda continuar sem dados, mantém o que já estava no arquivo."""
     ant = (antigo or {}).get("ptaxH") or {}
     h = {}
+    olinda_ok = True
     for m in MOEDAS:
-        rows = tentar("PTAX " + m, lambda m=m: ptax_moeda(m, PTAX_INI))
+        rows = None
+        if olinda_ok:
+            rows = tentar("PTAX " + m + " (Olinda)", lambda m=m: ptax_moeda(m, PTAX_INI, None, 1))
+            if not rows:
+                olinda_ok = False              # Olinda fora do ar: não insiste nas outras moedas
         if rows:
             h[m] = [[br(d), v] for d, v in rows]
-        elif m in ant:
-            h[m] = ant[m]
-        elif m == "USD":                      # sem o Olinda, o dólar vem da série SGS 1
-            h[m] = [[br(d), v] for d, v in pt if d >= PTAX_INI]
+    if len(h) < len(MOEDAS):
+        csv_h = tentar("PTAX (arquivo diário do BC)", lambda: ptax_csv(PTAX_INI, ant)) or {}
+        for m in MOEDAS:
+            if m not in h and csv_h.get(m):
+                h[m] = csv_h[m]
+    for m in MOEDAS:
+        if m not in h:
+            if m in ant:
+                h[m] = ant[m]
+            elif m == "USD":
+                h[m] = [[br(d), v] for d, v in pt if d >= PTAX_INI]
     return h
 
 

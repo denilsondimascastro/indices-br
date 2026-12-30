@@ -25,6 +25,9 @@ jobs:
           python-version: "3.12"
       - name: Buscar índices
         run: python update_indices.py
+      - name: Buscar extras (feriados, reajustes, Focus, ANP, commodities)
+        continue-on-error: true      # se uma fonte cair, os índices acima seguem normais
+        run: python update_extras.py
       - name: Gravar se mudou
         run: |
           git config user.name "indices-bot"
